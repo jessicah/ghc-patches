@@ -1,0 +1,1851 @@
+diff --git a/../temp/ghc-8.6.5/compiler/main/DriverPipeline.hs b/./compiler/main/DriverPipeline.hs
+index 92e3455..42985fc 100644
+--- a/../temp/ghc-8.6.5/compiler/main/DriverPipeline.hs
++++ b/./compiler/main/DriverPipeline.hs
+@@ -2155,11 +2155,13 @@ joinObjectFiles dflags o_files output_fn = do
+       ldIsGnuLd = sLdIsGnuLd mySettings
+       osInfo = platformOS (targetPlatform dflags)
+       ld_r args cc = SysTools.runLink dflags ([
+-                       SysTools.Option "-nostdlib",
+-                       SysTools.Option "-Wl,-r"
++                       SysTools.Option "-nostdlib"
+                      ]
++                     ++ (if osInfo == OSHaiku
++                          then [SysTools.Option "-r"]
++                          else [SysTools.Option "-Wl,-r"])
+                         -- See Note [No PIE while linking] in SysTools
+-                     ++ (if sGccSupportsNoPie mySettings
++                     ++ (if sGccSupportsNoPie mySettings && osInfo /= OSHaiku
+                           then [SysTools.Option "-no-pie"]
+                           else [])
+ 
+diff --git a/../temp/ghc-8.6.5/compiler/main/DynFlags.hs b/./compiler/main/DynFlags.hs
+index 5391326..2c67dc6 100644
+--- a/../temp/ghc-8.6.5/compiler/main/DynFlags.hs
++++ b/./compiler/main/DynFlags.hs
+@@ -4324,6 +4324,7 @@ validHoleFitsImpliedGFlags
+ default_PIC :: Platform -> [GeneralFlag]
+ default_PIC platform =
+   case (platformOS platform, platformArch platform) of
++    (OSHaiku, _) -> [Opt_PIC, Opt_PICExecutable]
+     (OSDarwin, ArchX86_64) -> [Opt_PIC]
+     (OSOpenBSD, ArchX86_64) -> [Opt_PIC] -- Due to PIE support in
+                                          -- OpenBSD since 5.3 release
+@@ -5322,6 +5323,9 @@ picCCOpts dflags = pieOpts ++ picOpts
+   where
+     picOpts =
+       case platformOS (targetPlatform dflags) of
++      OSHaiku
++       | gopt Opt_PIC dflags -> ["-fPIC", "-U__PIC__", "-D__PIC__"]
++       | otherwise -> []
+       OSDarwin
+           -- Apple prefers to do things the other way round.
+           -- PIC is on by default.
+@@ -5539,6 +5543,10 @@ makeDynFlagsConsistent dflags
+  | not (osElfTarget os) && gopt Opt_PIE dflags
+     = loop (gopt_unset dflags Opt_PIE)
+            "Position-independent only supported on ELF platforms"
++ | os == OSHaiku &&
++   not (gopt Opt_PIC dflags)
++    = loop (gopt_set dflags Opt_PIC)
++           "Enabling -fPIC as it is always on for this platform"
+  | os == OSDarwin &&
+    arch == ArchX86_64 &&
+    not (gopt Opt_PIC dflags)
+diff --git a/../temp/ghc-8.6.5/configure.ac b/./configure.ac
+index bbdf747..5948e68 100644
+--- a/../temp/ghc-8.6.5/configure.ac
++++ b/./configure.ac
+@@ -1217,7 +1217,7 @@ dnl ** Use MMAP in the runtime linker?
+ dnl --------------------------------------------------------------
+ 
+ case ${TargetOS} in
+-    linux|linux-android|freebsd|dragonfly|netbsd|openbsd|kfreebsdgnu|gnu|solaris2)
++    linux|linux-android|freebsd|dragonfly|netbsd|openbsd|kfreebsdgnu|gnu|solaris2|haiku)
+         RtsLinkerUseMmap=1
+         ;;
+     darwin|ios|watchos|tvos)
+diff --git a/../temp/ghc-8.6.5/libraries/Cabal/Cabal/Distribution/Simple/GHC.hs b/./libraries/Cabal/Cabal/Distribution/Simple/GHC.hs
+index 1d4a97a..ae94d90 100644
+--- a/../temp/ghc-8.6.5/libraries/Cabal/Cabal/Distribution/Simple/GHC.hs
++++ b/./libraries/Cabal/Cabal/Distribution/Simple/GHC.hs
+@@ -1642,6 +1642,7 @@ getRPaths lbi clbi | supportRPaths hostOS = do
+     supportRPaths Android     = False
+     supportRPaths Ghcjs       = False
+     supportRPaths Hurd        = False
++    supportRPaths Haiku       = False
+     supportRPaths (OtherOS _) = False
+     -- Do _not_ add a default case so that we get a warning here when a new OS
+     -- is added.
+diff --git a/../temp/ghc-8.6.5/libraries/Cabal/Cabal/Distribution/Simple/InstallDirs.hs b/./libraries/Cabal/Cabal/Distribution/Simple/InstallDirs.hs
+index e63ea73..c1a96a5 100644
+--- a/../temp/ghc-8.6.5/libraries/Cabal/Cabal/Distribution/Simple/InstallDirs.hs
++++ b/./libraries/Cabal/Cabal/Distribution/Simple/InstallDirs.hs
+@@ -190,6 +190,7 @@ defaultInstallDirs' False comp userInstall _hasLibs = do
+       else case buildOS of
+            Windows -> do windowsProgramFilesDir <- getWindowsProgramFilesDir
+                          return (windowsProgramFilesDir </> "Haskell")
++           Haiku   -> return "/boot/system/non-packaged"
+            _       -> return "/usr/local"
+   installLibDir <-
+       case buildOS of
+@@ -209,17 +210,25 @@ defaultInstallDirs' False comp userInstall _hasLibs = do
+       flibdir      = "$libdir",
+       libexecdir   = case buildOS of
+         Windows   -> "$prefix" </> "$libname"
++        Haiku     -> "$libdir"
+         _other    -> "$prefix" </> "libexec",
+       includedir   = "$libdir" </> "$libsubdir" </> "include",
+       datadir      = case buildOS of
+         Windows   -> "$prefix"
++        Haiku     -> "$prefix" </> "data"
+         _other    -> "$prefix" </> "share",
+       datasubdir   = "$abi" </> "$pkgid",
+-      docdir       = "$datadir" </> "doc" </> "$abi" </> "$pkgid",
+-      mandir       = "$datadir" </> "man",
++      docdir       = case buildOS of
++        Haiku      -> "$prefix" </> "documentation" </> "ghc"
++        _other     -> "$datadir" </> "doc" </> "$abi" </> "$pkgid",
++      mandir       = case buildOS of
++        Haiku      -> "$docdir" </> "man"
++        _other     -> "$datadir" </> "man",
+       htmldir      = "$docdir"  </> "html",
+       haddockdir   = "$htmldir",
+-      sysconfdir   = "$prefix" </> "etc"
++      sysconfdir   = case buildOS of
++        Haiku      -> "boot" </> "home" </> "config" </> "settings"
++        _other     -> "$prefix" </> "etc"
+   }
+ 
+ -- ---------------------------------------------------------------------------
+diff --git a/../temp/ghc-8.6.5/libraries/Cabal/Cabal/Distribution/Simple/PreProcess.hs b/./libraries/Cabal/Cabal/Distribution/Simple/PreProcess.hs
+index 4933028..76aa64e 100644
+--- a/../temp/ghc-8.6.5/libraries/Cabal/Cabal/Distribution/Simple/PreProcess.hs
++++ b/./libraries/Cabal/Cabal/Distribution/Simple/PreProcess.hs
+@@ -631,6 +631,7 @@ platformDefines lbi =
+       Android   -> ["android"]
+       Ghcjs     -> ["ghcjs"]
+       Hurd      -> ["hurd"]
++      Haiku     -> ["haiku"]
+       OtherOS _ -> []
+     archStr = case hostArch of
+       I386        -> ["i386"]
+diff --git a/../temp/ghc-8.6.5/libraries/Cabal/Cabal/Distribution/System.hs b/./libraries/Cabal/Cabal/Distribution/System.hs
+index ea1ae0d..4327f0e 100644
+--- a/../temp/ghc-8.6.5/libraries/Cabal/Cabal/Distribution/System.hs
++++ b/./libraries/Cabal/Cabal/Distribution/System.hs
+@@ -99,6 +99,7 @@ data OS = Linux | Windows | OSX        -- tier 1 desktop OSs
+         | Hurd                         -- GNU's microkernel
+         | IOS  | Android               -- mobile OSs
+         | Ghcjs
++        | Haiku
+         | OtherOS String
+   deriving (Eq, Generic, Ord, Show, Read, Typeable, Data)
+ 
+@@ -113,7 +114,8 @@ knownOSs = [Linux, Windows, OSX
+            ,HaLVM
+            ,Hurd
+            ,IOS, Android
+-           ,Ghcjs]
++           ,Ghcjs
++           ,Haiku]
+ 
+ osAliases :: ClassificationStrictness -> OS -> [String]
+ osAliases Permissive Windows = ["mingw32", "win32", "cygwin32"]
+@@ -125,6 +127,7 @@ osAliases Compat     FreeBSD = ["kfreebsdgnu"]
+ osAliases Permissive Solaris = ["solaris2"]
+ osAliases Compat     Solaris = ["solaris2"]
+ osAliases _          Android = ["linux-android"]
++osAliases _          Haiku   = ["haiku"]
+ osAliases _          _       = []
+ 
+ instance Pretty OS where
+diff --git a/../temp/ghc-8.6.5/libraries/base/include/HsBaseConfig.h.in b/./libraries/base/include/HsBaseConfig.h.in
+index 9b12ea7..b72a54c 100644
+--- a/../temp/ghc-8.6.5/libraries/base/include/HsBaseConfig.h.in
++++ b/./libraries/base/include/HsBaseConfig.h.in
+@@ -306,7 +306,7 @@
+ /* The value of SIGINT. */
+ #undef CONST_SIGINT
+ 
+-/* Define to 1 if you have the `clock_gettime' function. */
++/* Define to 1 if you have the 'clock_gettime' function. */
+ #undef HAVE_CLOCK_GETTIME
+ 
+ /* Define to 1 if you have the <ctype.h> header file. */
+@@ -315,13 +315,13 @@
+ /* Define if you have epoll support. */
+ #undef HAVE_EPOLL
+ 
+-/* Define to 1 if you have the `epoll_ctl' function. */
++/* Define to 1 if you have the 'epoll_ctl' function. */
+ #undef HAVE_EPOLL_CTL
+ 
+ /* Define to 1 if you have the <errno.h> header file. */
+ #undef HAVE_ERRNO_H
+ 
+-/* Define to 1 if you have the `eventfd' function. */
++/* Define to 1 if you have the 'eventfd' function. */
+ #undef HAVE_EVENTFD
+ 
+ /* Define to 1 if you have the <fcntl.h> header file. */
+@@ -330,25 +330,25 @@
+ /* Define if you have flock support. */
+ #undef HAVE_FLOCK
+ 
+-/* Define to 1 if you have the `ftruncate' function. */
++/* Define to 1 if you have the 'ftruncate' function. */
+ #undef HAVE_FTRUNCATE
+ 
+-/* Define to 1 if you have the `getclock' function. */
++/* Define to 1 if you have the 'getclock' function. */
+ #undef HAVE_GETCLOCK
+ 
+-/* Define to 1 if you have the `getrusage' function. */
++/* Define to 1 if you have the 'getrusage' function. */
+ #undef HAVE_GETRUSAGE
+ 
+ /* Define to 1 if you have the <inttypes.h> header file. */
+ #undef HAVE_INTTYPES_H
+ 
+-/* Define to 1 if you have the `iswspace' function. */
++/* Define to 1 if you have the 'iswspace' function. */
+ #undef HAVE_ISWSPACE
+ 
+-/* Define to 1 if you have the `kevent' function. */
++/* Define to 1 if you have the 'kevent' function. */
+ #undef HAVE_KEVENT
+ 
+-/* Define to 1 if you have the `kevent64' function. */
++/* Define to 1 if you have the 'kevent64' function. */
+ #undef HAVE_KEVENT64
+ 
+ /* Define if you have kqueue support. */
+@@ -360,20 +360,20 @@
+ /* Define to 1 if you have libcharset. */
+ #undef HAVE_LIBCHARSET
+ 
+-/* Define to 1 if you have the `rt' library (-lrt). */
++/* Define to 1 if you have the 'rt' library (-lrt). */
+ #undef HAVE_LIBRT
+ 
+ /* Define to 1 if you have the <limits.h> header file. */
+ #undef HAVE_LIMITS_H
+ 
+-/* Define to 1 if the system has the type `long long'. */
++/* Define to 1 if the system has the type 'long long'. */
+ #undef HAVE_LONG_LONG
+ 
+-/* Define to 1 if you have the `lstat' function. */
++/* Define to 1 if you have the 'lstat' function. */
+ #undef HAVE_LSTAT
+ 
+-/* Define to 1 if you have the <memory.h> header file. */
+-#undef HAVE_MEMORY_H
++/* Define to 1 if you have the <minix/config.h> header file. */
++#undef HAVE_MINIX_CONFIG_H
+ 
+ /* Define if you have open file descriptor lock support. */
+ #undef HAVE_OFD_LOCKING
+@@ -390,6 +390,9 @@
+ /* Define to 1 if you have the <stdint.h> header file. */
+ #undef HAVE_STDINT_H
+ 
++/* Define to 1 if you have the <stdio.h> header file. */
++#undef HAVE_STDIO_H
++
+ /* Define to 1 if you have the <stdlib.h> header file. */
+ #undef HAVE_STDLIB_H
+ 
+@@ -447,7 +450,7 @@
+ /* Define to 1 if you have the <termios.h> header file. */
+ #undef HAVE_TERMIOS_H
+ 
+-/* Define to 1 if you have the `times' function. */
++/* Define to 1 if you have the 'times' function. */
+ #undef HAVE_TIMES
+ 
+ /* Define to 1 if you have the <time.h> header file. */
+@@ -456,12 +459,15 @@
+ /* Define to 1 if you have the <unistd.h> header file. */
+ #undef HAVE_UNISTD_H
+ 
+-/* Define to 1 if you have the `unsetenv' function. */
++/* Define to 1 if you have the 'unsetenv' function. */
+ #undef HAVE_UNSETENV
+ 
+ /* Define to 1 if you have the <utime.h> header file. */
+ #undef HAVE_UTIME_H
+ 
++/* Define to 1 if you have the <wchar.h> header file. */
++#undef HAVE_WCHAR_H
++
+ /* Define to 1 if you have the <wctype.h> header file. */
+ #undef HAVE_WCTYPE_H
+ 
+@@ -471,7 +477,7 @@
+ /* Define to 1 if you have the <winsock.h> header file. */
+ #undef HAVE_WINSOCK_H
+ 
+-/* Define to 1 if you have the `_chsize' function. */
++/* Define to 1 if you have the '_chsize' function. */
+ #undef HAVE__CHSIZE
+ 
+ /* Define to Haskell type for blkcnt_t */
+@@ -633,60 +639,123 @@
+ /* Define to the version of this package. */
+ #undef PACKAGE_VERSION
+ 
+-/* The size of `kev.filter', as computed by sizeof. */
++/* The size of 'kev.filter', as computed by sizeof. */
+ #undef SIZEOF_KEV_FILTER
+ 
+-/* The size of `kev.flags', as computed by sizeof. */
++/* The size of 'kev.flags', as computed by sizeof. */
+ #undef SIZEOF_KEV_FLAGS
+ 
+-/* The size of `struct MD5Context', as computed by sizeof. */
++/* The size of 'struct MD5Context', as computed by sizeof. */
+ #undef SIZEOF_STRUCT_MD5CONTEXT
+ 
+-/* Define to 1 if you have the ANSI C header files. */
++/* Define to 1 if all of the C89 standard headers exist (not just the ones
++   required in a freestanding environment). This macro is provided for
++   backward compatibility; new code need not use it. */
+ #undef STDC_HEADERS
+ 
+ /* Define if stdlib.h declares unsetenv to return void. */
+ #undef UNSETENV_RETURNS_VOID
+ 
+-/* Enable extensions on AIX 3, Interix.  */
++/* Enable extensions on AIX, Interix, z/OS.  */
+ #ifndef _ALL_SOURCE
+ # undef _ALL_SOURCE
+ #endif
++/* Enable general extensions on macOS.  */
++#ifndef _DARWIN_C_SOURCE
++# undef _DARWIN_C_SOURCE
++#endif
++/* Enable general extensions on Solaris.  */
++#ifndef __EXTENSIONS__
++# undef __EXTENSIONS__
++#endif
+ /* Enable GNU extensions on systems that have them.  */
+ #ifndef _GNU_SOURCE
+ # undef _GNU_SOURCE
+ #endif
+-/* Enable threading extensions on Solaris.  */
++/* Enable X/Open compliant socket functions that do not require linking
++   with -lxnet on HP-UX 11.11.  */
++#ifndef _HPUX_ALT_XOPEN_SOCKET_API
++# undef _HPUX_ALT_XOPEN_SOCKET_API
++#endif
++/* Identify the host operating system as Minix.
++   This macro does not affect the system headers' behavior.
++   A future release of Autoconf may stop defining this macro.  */
++#ifndef _MINIX
++# undef _MINIX
++#endif
++/* Enable general extensions on NetBSD.
++   Enable NetBSD compatibility extensions on Minix.  */
++#ifndef _NETBSD_SOURCE
++# undef _NETBSD_SOURCE
++#endif
++/* Enable OpenBSD compatibility extensions on NetBSD.
++   Oddly enough, this does nothing on OpenBSD.  */
++#ifndef _OPENBSD_SOURCE
++# undef _OPENBSD_SOURCE
++#endif
++/* Define to 1 if needed for POSIX-compatible behavior.  */
++#ifndef _POSIX_SOURCE
++# undef _POSIX_SOURCE
++#endif
++/* Define to 2 if needed for POSIX-compatible behavior.  */
++#ifndef _POSIX_1_SOURCE
++# undef _POSIX_1_SOURCE
++#endif
++/* Enable POSIX-compatible threading on Solaris.  */
+ #ifndef _POSIX_PTHREAD_SEMANTICS
+ # undef _POSIX_PTHREAD_SEMANTICS
+ #endif
++/* Enable extensions specified by ISO/IEC TS 18661-5:2014.  */
++#ifndef __STDC_WANT_IEC_60559_ATTRIBS_EXT__
++# undef __STDC_WANT_IEC_60559_ATTRIBS_EXT__
++#endif
++/* Enable extensions specified by ISO/IEC TS 18661-1:2014.  */
++#ifndef __STDC_WANT_IEC_60559_BFP_EXT__
++# undef __STDC_WANT_IEC_60559_BFP_EXT__
++#endif
++/* Enable extensions specified by ISO/IEC TS 18661-2:2015.  */
++#ifndef __STDC_WANT_IEC_60559_DFP_EXT__
++# undef __STDC_WANT_IEC_60559_DFP_EXT__
++#endif
++/* Enable extensions specified by C23 Annex F.  */
++#ifndef __STDC_WANT_IEC_60559_EXT__
++# undef __STDC_WANT_IEC_60559_EXT__
++#endif
++/* Enable extensions specified by ISO/IEC TS 18661-4:2015.  */
++#ifndef __STDC_WANT_IEC_60559_FUNCS_EXT__
++# undef __STDC_WANT_IEC_60559_FUNCS_EXT__
++#endif
++/* Enable extensions specified by C23 Annex H and ISO/IEC TS 18661-3:2015.  */
++#ifndef __STDC_WANT_IEC_60559_TYPES_EXT__
++# undef __STDC_WANT_IEC_60559_TYPES_EXT__
++#endif
++/* Enable extensions specified by ISO/IEC TR 24731-2:2010.  */
++#ifndef __STDC_WANT_LIB_EXT2__
++# undef __STDC_WANT_LIB_EXT2__
++#endif
++/* Enable extensions specified by ISO/IEC 24747:2009.  */
++#ifndef __STDC_WANT_MATH_SPEC_FUNCS__
++# undef __STDC_WANT_MATH_SPEC_FUNCS__
++#endif
+ /* Enable extensions on HP NonStop.  */
+ #ifndef _TANDEM_SOURCE
+ # undef _TANDEM_SOURCE
+ #endif
+-/* Enable general extensions on Solaris.  */
+-#ifndef __EXTENSIONS__
+-# undef __EXTENSIONS__
++/* Enable X/Open extensions.  Define to 500 only if necessary
++   to make mbstate_t available.  */
++#ifndef _XOPEN_SOURCE
++# undef _XOPEN_SOURCE
+ #endif
+ 
+ 
+-/* Enable large inode numbers on Mac OS X 10.5.  */
+-#ifndef _DARWIN_USE_64_BIT_INODE
+-# define _DARWIN_USE_64_BIT_INODE 1
+-#endif
+-
+ /* Number of bits in a file offset, on hosts where this is settable. */
+ #undef _FILE_OFFSET_BITS
+ 
+-/* Define for large files, on AIX-style hosts. */
++/* Define to 1 on platforms where this makes off_t a 64-bit type. */
+ #undef _LARGE_FILES
+ 
+-/* Define to 1 if on MINIX. */
+-#undef _MINIX
+-
+-/* Define to 2 if the system does not provide POSIX.1 features except with
+-   this defined. */
+-#undef _POSIX_1_SOURCE
++/* Number of bits in time_t, on hosts where this is settable. */
++#undef _TIME_BITS
+ 
+-/* Define to 1 if you need to in order for `stat' and other things to work. */
+-#undef _POSIX_SOURCE
++/* Define to 1 on platforms where this makes time_t a 64-bit type. */
++#undef __MINGW_USE_VC2005_COMPAT
+diff --git a/../temp/ghc-8.6.5/libraries/directory/HsDirectoryConfig.h.in b/./libraries/directory/HsDirectoryConfig.h.in
+index 10a4975..e08ce87 100644
+--- a/../temp/ghc-8.6.5/libraries/directory/HsDirectoryConfig.h.in
++++ b/./libraries/directory/HsDirectoryConfig.h.in
+@@ -3,13 +3,13 @@
+ /* Filename extension of executable files */
+ #undef EXE_EXTENSION
+ 
+-/* Define to 1 if you have the `CreateSymbolicLinkW' function. */
++/* Define to 1 if you have the 'CreateSymbolicLinkW' function. */
+ #undef HAVE_CREATESYMBOLICLINKW
+ 
+ /* Define to 1 if you have the <fcntl.h> header file. */
+ #undef HAVE_FCNTL_H
+ 
+-/* Define to 1 if you have the `GetFinalPathNameByHandleW' function. */
++/* Define to 1 if you have the 'GetFinalPathNameByHandleW' function. */
+ #undef HAVE_GETFINALPATHNAMEBYHANDLEW
+ 
+ /* Define to 1 if you have the <inttypes.h> header file. */
+@@ -18,12 +18,12 @@
+ /* Define to 1 if you have the <limits.h> header file. */
+ #undef HAVE_LIMITS_H
+ 
+-/* Define to 1 if you have the <memory.h> header file. */
+-#undef HAVE_MEMORY_H
+-
+ /* Define to 1 if you have the <stdint.h> header file. */
+ #undef HAVE_STDINT_H
+ 
++/* Define to 1 if you have the <stdio.h> header file. */
++#undef HAVE_STDIO_H
++
+ /* Define to 1 if you have the <stdlib.h> header file. */
+ #undef HAVE_STDLIB_H
+ 
+@@ -45,7 +45,7 @@
+ /* Define to 1 if you have the <unistd.h> header file. */
+ #undef HAVE_UNISTD_H
+ 
+-/* Define to 1 if you have the `utimensat' function. */
++/* Define to 1 if you have the 'utimensat' function. */
+ #undef HAVE_UTIMENSAT
+ 
+ /* Define to the address where bug reports for this package should be sent. */
+@@ -66,5 +66,7 @@
+ /* Define to the version of this package. */
+ #undef PACKAGE_VERSION
+ 
+-/* Define to 1 if you have the ANSI C header files. */
++/* Define to 1 if all of the C89 standard headers exist (not just the ones
++   required in a freestanding environment). This macro is provided for
++   backward compatibility; new code need not use it. */
+ #undef STDC_HEADERS
+diff --git a/../temp/ghc-8.6.5/libraries/directory/System/Directory/Internal/Posix.hsc b/./libraries/directory/System/Directory/Internal/Posix.hsc
+index 5a4d5dc..7c59691 100644
+--- a/../temp/ghc-8.6.5/libraries/directory/System/Directory/Internal/Posix.hsc
++++ b/./libraries/directory/System/Directory/Internal/Posix.hsc
+@@ -294,7 +294,11 @@ getXdgDirectoryListInternal xdgDirs =
+ 
+ getAppUserDataDirectoryInternal :: FilePath -> IO FilePath
+ getAppUserDataDirectoryInternal appName =
++# if defined(haiku_HOST_OS)
++  (\ home -> home <> ("/config/settings/" ++ appName)) <$> getHomeDirectoryInternal
++# else
+   (\ home -> home <> ('/' : '.' : appName)) <$> getHomeDirectoryInternal
++# endif
+ 
+ getUserDocumentsDirectoryInternal :: IO FilePath
+ getUserDocumentsDirectoryInternal = getHomeDirectoryInternal
+diff --git a/../temp/ghc-8.6.5/libraries/process/include/HsProcessConfig.h.in b/./libraries/process/include/HsProcessConfig.h.in
+index 91e0503..da4bfd5 100644
+--- a/../temp/ghc-8.6.5/libraries/process/include/HsProcessConfig.h.in
++++ b/./libraries/process/include/HsProcessConfig.h.in
+@@ -9,16 +9,13 @@
+ /* Define to 1 if you have the <fcntl.h> header file. */
+ #undef HAVE_FCNTL_H
+ 
+-/* Define to 1 if you have the `fork' function. */
++/* Define to 1 if you have the 'fork' function. */
+ #undef HAVE_FORK
+ 
+ /* Define to 1 if you have the <inttypes.h> header file. */
+ #undef HAVE_INTTYPES_H
+ 
+-/* Define to 1 if you have the <memory.h> header file. */
+-#undef HAVE_MEMORY_H
+-
+-/* Define to 1 if you have the `setitimer' function. */
++/* Define to 1 if you have the 'setitimer' function. */
+ #undef HAVE_SETITIMER
+ 
+ /* Define to 1 if you have the <signal.h> header file. */
+@@ -27,6 +24,9 @@
+ /* Define to 1 if you have the <stdint.h> header file. */
+ #undef HAVE_STDINT_H
+ 
++/* Define to 1 if you have the <stdio.h> header file. */
++#undef HAVE_STDIO_H
++
+ /* Define to 1 if you have the <stdlib.h> header file. */
+ #undef HAVE_STDLIB_H
+ 
+@@ -36,7 +36,7 @@
+ /* Define to 1 if you have the <string.h> header file. */
+ #undef HAVE_STRING_H
+ 
+-/* Define to 1 if you have the `sysconf' function. */
++/* Define to 1 if you have the 'sysconf' function. */
+ #undef HAVE_SYSCONF
+ 
+ /* Define to 1 if you have the <sys/stat.h> header file. */
+@@ -51,16 +51,16 @@
+ /* Define to 1 if you have the <unistd.h> header file. */
+ #undef HAVE_UNISTD_H
+ 
+-/* Define to 1 if you have the `vfork' function. */
++/* Define to 1 if you have the 'vfork' function. */
+ #undef HAVE_VFORK
+ 
+ /* Define to 1 if you have the <vfork.h> header file. */
+ #undef HAVE_VFORK_H
+ 
+-/* Define to 1 if `fork' works. */
++/* Define to 1 if 'fork' works. */
+ #undef HAVE_WORKING_FORK
+ 
+-/* Define to 1 if `vfork' works. */
++/* Define to 1 if 'vfork' works. */
+ #undef HAVE_WORKING_VFORK
+ 
+ /* Define to the address where bug reports for this package should be sent. */
+@@ -81,11 +81,13 @@
+ /* Define to the version of this package. */
+ #undef PACKAGE_VERSION
+ 
+-/* Define to 1 if you have the ANSI C header files. */
++/* Define to 1 if all of the C89 standard headers exist (not just the ones
++   required in a freestanding environment). This macro is provided for
++   backward compatibility; new code need not use it. */
+ #undef STDC_HEADERS
+ 
+-/* Define to `int' if <sys/types.h> does not define. */
++/* Define as a signed integer type capable of holding a process identifier. */
+ #undef pid_t
+ 
+-/* Define as `fork' if `vfork' does not work. */
++/* Define as 'fork' if 'vfork' does not work. */
+ #undef vfork
+diff --git a/../temp/ghc-8.6.5/libraries/time/lib/include/HsTimeConfig.h.in b/./libraries/time/lib/include/HsTimeConfig.h.in
+index 76304e8..7d21d08 100644
+--- a/../temp/ghc-8.6.5/libraries/time/lib/include/HsTimeConfig.h.in
++++ b/./libraries/time/lib/include/HsTimeConfig.h.in
+@@ -1,31 +1,34 @@
+ /* lib/include/HsTimeConfig.h.in.  Generated from configure.ac by autoheader.  */
+ 
+-/* Define to 1 if you have the `clock_gettime' function. */
++/* Define to 1 if you have the 'clock_gettime' function. */
+ #undef HAVE_CLOCK_GETTIME
+ 
+-/* Define to 1 if you have the declaration of `altzone', and to 0 if you
++/* Define to 1 if you have the declaration of 'altzone', and to 0 if you
+    don't. */
+ #undef HAVE_DECL_ALTZONE
+ 
+-/* Define to 1 if you have the declaration of `tzname', and to 0 if you don't.
++/* Define to 1 if you have the declaration of 'tzname', and to 0 if you don't.
+    */
+ #undef HAVE_DECL_TZNAME
+ 
+-/* Define to 1 if you have the `gmtime_r' function. */
++/* Define to 1 if you have the 'gmtime_r' function. */
+ #undef HAVE_GMTIME_R
+ 
+ /* Define to 1 if you have the <inttypes.h> header file. */
+ #undef HAVE_INTTYPES_H
+ 
+-/* Define to 1 if you have the `localtime_r' function. */
++/* Define to 1 if you have the 'localtime_r' function. */
+ #undef HAVE_LOCALTIME_R
+ 
+-/* Define to 1 if you have the <memory.h> header file. */
+-#undef HAVE_MEMORY_H
++/* Define to 1 if you have the <minix/config.h> header file. */
++#undef HAVE_MINIX_CONFIG_H
+ 
+ /* Define to 1 if you have the <stdint.h> header file. */
+ #undef HAVE_STDINT_H
+ 
++/* Define to 1 if you have the <stdio.h> header file. */
++#undef HAVE_STDIO_H
++
+ /* Define to 1 if you have the <stdlib.h> header file. */
+ #undef HAVE_STDLIB_H
+ 
+@@ -35,7 +38,7 @@
+ /* Define to 1 if you have the <string.h> header file. */
+ #undef HAVE_STRING_H
+ 
+-/* Define to 1 if `tm_zone' is a member of `struct tm'. */
++/* Define to 1 if 'tm_zone' is a member of 'struct tm'. */
+ #undef HAVE_STRUCT_TM_TM_ZONE
+ 
+ /* Define to 1 if you have the <sys/stat.h> header file. */
+@@ -50,17 +53,20 @@
+ /* Define to 1 if you have the <time.h> header file. */
+ #undef HAVE_TIME_H
+ 
+-/* Define to 1 if your `struct tm' has `tm_zone'. Deprecated, use
+-   `HAVE_STRUCT_TM_TM_ZONE' instead. */
++/* Define to 1 if your 'struct tm' has 'tm_zone'. Deprecated, use
++   'HAVE_STRUCT_TM_TM_ZONE' instead. */
+ #undef HAVE_TM_ZONE
+ 
+-/* Define to 1 if you don't have `tm_zone' but do have the external array
+-   `tzname'. */
++/* Define to 1 if you don't have 'tm_zone' but do have the external array
++   'tzname'. */
+ #undef HAVE_TZNAME
+ 
+ /* Define to 1 if you have the <unistd.h> header file. */
+ #undef HAVE_UNISTD_H
+ 
++/* Define to 1 if you have the <wchar.h> header file. */
++#undef HAVE_WCHAR_H
++
+ /* Define to the address where bug reports for this package should be sent. */
+ #undef PACKAGE_BUGREPORT
+ 
+@@ -79,43 +85,106 @@
+ /* Define to the version of this package. */
+ #undef PACKAGE_VERSION
+ 
+-/* Define to 1 if you have the ANSI C header files. */
++/* Define to 1 if all of the C89 standard headers exist (not just the ones
++   required in a freestanding environment). This macro is provided for
++   backward compatibility; new code need not use it. */
+ #undef STDC_HEADERS
+ 
+-/* Define to 1 if you can safely include both <sys/time.h> and <time.h>. */
++/* Define to 1 if you can safely include both <sys/time.h> and <time.h>. This
++   macro is obsolete. */
+ #undef TIME_WITH_SYS_TIME
+ 
+-/* Define to 1 if your <sys/time.h> declares `struct tm'. */
++/* Define to 1 if your <sys/time.h> declares 'struct tm'. */
+ #undef TM_IN_SYS_TIME
+ 
+-/* Enable extensions on AIX 3, Interix.  */
++/* Enable extensions on AIX, Interix, z/OS.  */
+ #ifndef _ALL_SOURCE
+ # undef _ALL_SOURCE
+ #endif
++/* Enable general extensions on macOS.  */
++#ifndef _DARWIN_C_SOURCE
++# undef _DARWIN_C_SOURCE
++#endif
++/* Enable general extensions on Solaris.  */
++#ifndef __EXTENSIONS__
++# undef __EXTENSIONS__
++#endif
+ /* Enable GNU extensions on systems that have them.  */
+ #ifndef _GNU_SOURCE
+ # undef _GNU_SOURCE
+ #endif
+-/* Enable threading extensions on Solaris.  */
++/* Enable X/Open compliant socket functions that do not require linking
++   with -lxnet on HP-UX 11.11.  */
++#ifndef _HPUX_ALT_XOPEN_SOCKET_API
++# undef _HPUX_ALT_XOPEN_SOCKET_API
++#endif
++/* Identify the host operating system as Minix.
++   This macro does not affect the system headers' behavior.
++   A future release of Autoconf may stop defining this macro.  */
++#ifndef _MINIX
++# undef _MINIX
++#endif
++/* Enable general extensions on NetBSD.
++   Enable NetBSD compatibility extensions on Minix.  */
++#ifndef _NETBSD_SOURCE
++# undef _NETBSD_SOURCE
++#endif
++/* Enable OpenBSD compatibility extensions on NetBSD.
++   Oddly enough, this does nothing on OpenBSD.  */
++#ifndef _OPENBSD_SOURCE
++# undef _OPENBSD_SOURCE
++#endif
++/* Define to 1 if needed for POSIX-compatible behavior.  */
++#ifndef _POSIX_SOURCE
++# undef _POSIX_SOURCE
++#endif
++/* Define to 2 if needed for POSIX-compatible behavior.  */
++#ifndef _POSIX_1_SOURCE
++# undef _POSIX_1_SOURCE
++#endif
++/* Enable POSIX-compatible threading on Solaris.  */
+ #ifndef _POSIX_PTHREAD_SEMANTICS
+ # undef _POSIX_PTHREAD_SEMANTICS
+ #endif
++/* Enable extensions specified by ISO/IEC TS 18661-5:2014.  */
++#ifndef __STDC_WANT_IEC_60559_ATTRIBS_EXT__
++# undef __STDC_WANT_IEC_60559_ATTRIBS_EXT__
++#endif
++/* Enable extensions specified by ISO/IEC TS 18661-1:2014.  */
++#ifndef __STDC_WANT_IEC_60559_BFP_EXT__
++# undef __STDC_WANT_IEC_60559_BFP_EXT__
++#endif
++/* Enable extensions specified by ISO/IEC TS 18661-2:2015.  */
++#ifndef __STDC_WANT_IEC_60559_DFP_EXT__
++# undef __STDC_WANT_IEC_60559_DFP_EXT__
++#endif
++/* Enable extensions specified by C23 Annex F.  */
++#ifndef __STDC_WANT_IEC_60559_EXT__
++# undef __STDC_WANT_IEC_60559_EXT__
++#endif
++/* Enable extensions specified by ISO/IEC TS 18661-4:2015.  */
++#ifndef __STDC_WANT_IEC_60559_FUNCS_EXT__
++# undef __STDC_WANT_IEC_60559_FUNCS_EXT__
++#endif
++/* Enable extensions specified by C23 Annex H and ISO/IEC TS 18661-3:2015.  */
++#ifndef __STDC_WANT_IEC_60559_TYPES_EXT__
++# undef __STDC_WANT_IEC_60559_TYPES_EXT__
++#endif
++/* Enable extensions specified by ISO/IEC TR 24731-2:2010.  */
++#ifndef __STDC_WANT_LIB_EXT2__
++# undef __STDC_WANT_LIB_EXT2__
++#endif
++/* Enable extensions specified by ISO/IEC 24747:2009.  */
++#ifndef __STDC_WANT_MATH_SPEC_FUNCS__
++# undef __STDC_WANT_MATH_SPEC_FUNCS__
++#endif
+ /* Enable extensions on HP NonStop.  */
+ #ifndef _TANDEM_SOURCE
+ # undef _TANDEM_SOURCE
+ #endif
+-/* Enable general extensions on Solaris.  */
+-#ifndef __EXTENSIONS__
+-# undef __EXTENSIONS__
++/* Enable X/Open extensions.  Define to 500 only if necessary
++   to make mbstate_t available.  */
++#ifndef _XOPEN_SOURCE
++# undef _XOPEN_SOURCE
+ #endif
+ 
+-
+-/* Define to 1 if on MINIX. */
+-#undef _MINIX
+-
+-/* Define to 2 if the system does not provide POSIX.1 features except with
+-   this defined. */
+-#undef _POSIX_1_SOURCE
+-
+-/* Define to 1 if you need to in order for `stat' and other things to work. */
+-#undef _POSIX_SOURCE
+diff --git a/../temp/ghc-8.6.5/libraries/unix/include/HsUnixConfig.h.in b/./libraries/unix/include/HsUnixConfig.h.in
+index 1f66271..e3b071e 100644
+--- a/../temp/ghc-8.6.5/libraries/unix/include/HsUnixConfig.h.in
++++ b/./libraries/unix/include/HsUnixConfig.h.in
+@@ -102,25 +102,25 @@
+ /* Define to 1 if you have the <bsd/libutil.h> header file. */
+ #undef HAVE_BSD_LIBUTIL_H
+ 
+-/* Define to 1 if you have the `clearenv' function. */
++/* Define to 1 if you have the 'clearenv' function. */
+ #undef HAVE_CLEARENV
+ 
+ /* Define to 1 if you have the `ctermid' function. */
+ #undef HAVE_CTERMID
+ 
+-/* Define to 1 if you have the declaration of `ctermid', and to 0 if you
++/* Define to 1 if you have the declaration of 'ctermid', and to 0 if you
+    don't. */
+ #undef HAVE_DECL_CTERMID
+ 
+-/* Define to 1 if you have the declaration of `execvpe', and to 0 if you
++/* Define to 1 if you have the declaration of 'execvpe', and to 0 if you
+    don't. */
+ #undef HAVE_DECL_EXECVPE
+ 
+-/* Define to 1 if you have the declaration of `fdatasync', and to 0 if you
++/* Define to 1 if you have the declaration of 'fdatasync', and to 0 if you
+    don't. */
+ #undef HAVE_DECL_FDATASYNC
+ 
+-/* Define to 1 if you have the declaration of `tcdrain', and to 0 if you
++/* Define to 1 if you have the declaration of 'tcdrain', and to 0 if you
+    don't. */
+ #undef HAVE_DECL_TCDRAIN
+ 
+@@ -133,46 +133,46 @@
+ /* Define to 1 if you have the <dirent.h> header file. */
+ #undef HAVE_DIRENT_H
+ 
+-/* Define to 1 if you have the `execvpe' function. */
++/* Define to 1 if you have the 'execvpe' function. */
+ #undef HAVE_EXECVPE
+ 
+ /* Define to 1 if you have the <fcntl.h> header file. */
+ #undef HAVE_FCNTL_H
+ 
+-/* Define to 1 if you have the `fdatasync' function. */
++/* Define to 1 if you have the 'fdatasync' function. */
+ #undef HAVE_FDATASYNC
+ 
+-/* Define to 1 if you have the `fsync' function. */
++/* Define to 1 if you have the 'fsync' function. */
+ #undef HAVE_FSYNC
+ 
+-/* Define to 1 if you have the `futimens' function. */
++/* Define to 1 if you have the 'futimens' function. */
+ #undef HAVE_FUTIMENS
+ 
+-/* Define to 1 if you have the `futimes' function. */
++/* Define to 1 if you have the 'futimes' function. */
+ #undef HAVE_FUTIMES
+ 
+-/* Define to 1 if you have the `getgrent' function. */
++/* Define to 1 if you have the 'getgrent' function. */
+ #undef HAVE_GETGRENT
+ 
+-/* Define to 1 if you have the `getgrgid_r' function. */
++/* Define to 1 if you have the 'getgrgid_r' function. */
+ #undef HAVE_GETGRGID_R
+ 
+-/* Define to 1 if you have the `getgrnam_r' function. */
++/* Define to 1 if you have the 'getgrnam_r' function. */
+ #undef HAVE_GETGRNAM_R
+ 
+-/* Define to 1 if you have the `getpwent' function. */
++/* Define to 1 if you have the 'getpwent' function. */
+ #undef HAVE_GETPWENT
+ 
+-/* Define to 1 if you have the `getpwnam' function. */
++/* Define to 1 if you have the 'getpwnam' function. */
+ #undef HAVE_GETPWNAM
+ 
+-/* Define to 1 if you have the `getpwnam_r' function. */
++/* Define to 1 if you have the 'getpwnam_r' function. */
+ #undef HAVE_GETPWNAM_R
+ 
+-/* Define to 1 if you have the `getpwuid' function. */
++/* Define to 1 if you have the 'getpwuid' function. */
+ #undef HAVE_GETPWUID
+ 
+-/* Define to 1 if you have the `getpwuid_r' function. */
++/* Define to 1 if you have the 'getpwuid_r' function. */
+ #undef HAVE_GETPWUID_R
+ 
+ /* Define to 1 if you have the <grp.h> header file. */
+@@ -181,7 +181,7 @@
+ /* Define to 1 if you have the <inttypes.h> header file. */
+ #undef HAVE_INTTYPES_H
+ 
+-/* Define to 1 if you have the `lchown' function. */
++/* Define to 1 if you have the 'lchown' function. */
+ #undef HAVE_LCHOWN
+ 
+ /* Define to 1 if you have the <libutil.h> header file. */
+@@ -190,34 +190,34 @@
+ /* Define to 1 if you have the <limits.h> header file. */
+ #undef HAVE_LIMITS_H
+ 
+-/* Define to 1 if you have the `lutimes' function. */
++/* Define to 1 if you have the 'lutimes' function. */
+ #undef HAVE_LUTIMES
+ 
+-/* Define to 1 if you have the <memory.h> header file. */
+-#undef HAVE_MEMORY_H
++/* Define to 1 if you have the <minix/config.h> header file. */
++#undef HAVE_MINIX_CONFIG_H
+ 
+-/* Define to 1 if you have the `mkdtemp' function. */
++/* Define to 1 if you have the 'mkdtemp' function. */
+ #undef HAVE_MKDTEMP
+ 
+-/* Define to 1 if you have the `mkstemps' function. */
++/* Define to 1 if you have the 'mkstemps' function. */
+ #undef HAVE_MKSTEMPS
+ 
+-/* Define to 1 if you have the `nanosleep' function. */
++/* Define to 1 if you have the 'nanosleep' function. */
+ #undef HAVE_NANOSLEEP
+ 
+ /* Ignore the pw_gecos member of passwd where it does not exist */
+ #undef HAVE_NO_PASSWD_PW_GECOS
+ 
+-/* Define to 1 if you have the `openpty' function. */
++/* Define to 1 if you have the 'openpty' function. */
+ #undef HAVE_OPENPTY
+ 
+-/* Define to 1 if you have the `posix_fadvise' function. */
++/* Define to 1 if you have the 'posix_fadvise' function. */
+ #undef HAVE_POSIX_FADVISE
+ 
+-/* Define to 1 if you have the `posix_fallocate' function. */
++/* Define to 1 if you have the 'posix_fallocate' function. */
+ #undef HAVE_POSIX_FALLOCATE
+ 
+-/* Define to 1 if you have the `ptsname' function. */
++/* Define to 1 if you have the 'ptsname' function. */
+ #undef HAVE_PTSNAME
+ 
+ /* Define to 1 if you have the <pty.h> header file. */
+@@ -226,7 +226,7 @@
+ /* Define to 1 if you have the <pwd.h> header file. */
+ #undef HAVE_PWD_H
+ 
+-/* Define to 1 if you have the `readdir_r' function. */
++/* Define to 1 if you have the 'readdir_r' function. */
+ #undef HAVE_READDIR_R
+ 
+ /* Define to 1 if RTLD_DEFAULT is available. */
+@@ -241,19 +241,19 @@
+ /* Define to 1 if <unistd.h> defines _SC_GETPW_R_SIZE_MAX. */
+ #undef HAVE_SC_GETPW_R_SIZE_MAX
+ 
+-/* Define to 1 if you have the `seekdir' function. */
++/* Define to 1 if you have the 'seekdir' function. */
+ #undef HAVE_SEEKDIR
+ 
+-/* Define to 1 if you have the `setenv' function. */
++/* Define to 1 if you have the 'setenv' function. */
+ #undef HAVE_SETENV
+ 
+-/* Define to 1 if you have the `setitimer' function. */
++/* Define to 1 if you have the 'setitimer' function. */
+ #undef HAVE_SETITIMER
+ 
+-/* Define to 1 if you have the `shm_open' function. */
++/* Define to 1 if you have the 'shm_open' function. */
+ #undef HAVE_SHM_OPEN
+ 
+-/* Define to 1 if you have the `shm_unlink' function. */
++/* Define to 1 if you have the 'shm_unlink' function. */
+ #undef HAVE_SHM_UNLINK
+ 
+ /* Define to 1 if you have the <signal.h> header file. */
+@@ -262,6 +262,9 @@
+ /* Define to 1 if you have the <stdint.h> header file. */
+ #undef HAVE_STDINT_H
+ 
++/* Define to 1 if you have the <stdio.h> header file. */
++#undef HAVE_STDIO_H
++
+ /* Define to 1 if you have the <stdlib.h> header file. */
+ #undef HAVE_STDLIB_H
+ 
+@@ -271,52 +274,52 @@
+ /* Define to 1 if you have the <string.h> header file. */
+ #undef HAVE_STRING_H
+ 
+-/* Define to 1 if `st_atim' is a member of `struct stat'. */
++/* Define to 1 if 'st_atim' is a member of 'struct stat'. */
+ #undef HAVE_STRUCT_STAT_ST_ATIM
+ 
+-/* Define to 1 if `st_atimensec' is a member of `struct stat'. */
++/* Define to 1 if 'st_atimensec' is a member of 'struct stat'. */
+ #undef HAVE_STRUCT_STAT_ST_ATIMENSEC
+ 
+-/* Define to 1 if `st_atimespec' is a member of `struct stat'. */
++/* Define to 1 if 'st_atimespec' is a member of 'struct stat'. */
+ #undef HAVE_STRUCT_STAT_ST_ATIMESPEC
+ 
+-/* Define to 1 if `st_atime_n' is a member of `struct stat'. */
++/* Define to 1 if 'st_atime_n' is a member of 'struct stat'. */
+ #undef HAVE_STRUCT_STAT_ST_ATIME_N
+ 
+-/* Define to 1 if `st_ctim' is a member of `struct stat'. */
++/* Define to 1 if 'st_ctim' is a member of 'struct stat'. */
+ #undef HAVE_STRUCT_STAT_ST_CTIM
+ 
+-/* Define to 1 if `st_ctimensec' is a member of `struct stat'. */
++/* Define to 1 if 'st_ctimensec' is a member of 'struct stat'. */
+ #undef HAVE_STRUCT_STAT_ST_CTIMENSEC
+ 
+-/* Define to 1 if `st_ctimespec' is a member of `struct stat'. */
++/* Define to 1 if 'st_ctimespec' is a member of 'struct stat'. */
+ #undef HAVE_STRUCT_STAT_ST_CTIMESPEC
+ 
+-/* Define to 1 if `st_ctime_n' is a member of `struct stat'. */
++/* Define to 1 if 'st_ctime_n' is a member of 'struct stat'. */
+ #undef HAVE_STRUCT_STAT_ST_CTIME_N
+ 
+-/* Define to 1 if `st_mtim' is a member of `struct stat'. */
++/* Define to 1 if 'st_mtim' is a member of 'struct stat'. */
+ #undef HAVE_STRUCT_STAT_ST_MTIM
+ 
+-/* Define to 1 if `st_mtimensec' is a member of `struct stat'. */
++/* Define to 1 if 'st_mtimensec' is a member of 'struct stat'. */
+ #undef HAVE_STRUCT_STAT_ST_MTIMENSEC
+ 
+-/* Define to 1 if `st_mtimespec' is a member of `struct stat'. */
++/* Define to 1 if 'st_mtimespec' is a member of 'struct stat'. */
+ #undef HAVE_STRUCT_STAT_ST_MTIMESPEC
+ 
+-/* Define to 1 if `st_mtime_n' is a member of `struct stat'. */
++/* Define to 1 if 'st_mtime_n' is a member of 'struct stat'. */
+ #undef HAVE_STRUCT_STAT_ST_MTIME_N
+ 
+-/* Define to 1 if `st_uatime' is a member of `struct stat'. */
++/* Define to 1 if 'st_uatime' is a member of 'struct stat'. */
+ #undef HAVE_STRUCT_STAT_ST_UATIME
+ 
+-/* Define to 1 if `st_uctime' is a member of `struct stat'. */
++/* Define to 1 if 'st_uctime' is a member of 'struct stat'. */
+ #undef HAVE_STRUCT_STAT_ST_UCTIME
+ 
+-/* Define to 1 if `st_umtime' is a member of `struct stat'. */
++/* Define to 1 if 'st_umtime' is a member of 'struct stat'. */
+ #undef HAVE_STRUCT_STAT_ST_UMTIME
+ 
+-/* Define to 1 if you have the `sysconf' function. */
++/* Define to 1 if you have the 'sysconf' function. */
+ #undef HAVE_SYSCONF
+ 
+ /* Define to 1 if you have the <sys/resource.h> header file. */
+@@ -343,7 +346,7 @@
+ /* Define to 1 if you have the `tcdrain' function. */
+ #undef HAVE_TCDRAIN
+ 
+-/* Define to 1 if you have the `telldir' function. */
++/* Define to 1 if you have the 'telldir' function. */
+ #undef HAVE_TELLDIR
+ 
+ /* Define to 1 if you have the <termios.h> header file. */
+@@ -355,10 +358,10 @@
+ /* Define to 1 if you have the <unistd.h> header file. */
+ #undef HAVE_UNISTD_H
+ 
+-/* Define to 1 if you have the `unsetenv' function. */
++/* Define to 1 if you have the 'unsetenv' function. */
+ #undef HAVE_UNSETENV
+ 
+-/* Define to 1 if you have the `utimensat' function. */
++/* Define to 1 if you have the 'utimensat' function. */
+ #undef HAVE_UTIMENSAT
+ 
+ /* Define to 1 if you have the <utime.h> header file. */
+@@ -367,7 +370,10 @@
+ /* Define to 1 if you have the <utmp.h> header file. */
+ #undef HAVE_UTMP_H
+ 
+-/* Define to 1 if you have the `_NSGetEnviron' function. */
++/* Define to 1 if you have the <wchar.h> header file. */
++#undef HAVE_WCHAR_H
++
++/* Define to 1 if you have the '_NSGetEnviron' function. */
+ #undef HAVE__NSGETENVIRON
+ 
+ /* Define to the address where bug reports for this package should be sent. */
+@@ -388,57 +394,120 @@
+ /* Define to the version of this package. */
+ #undef PACKAGE_VERSION
+ 
+-/* Define to 1 if you have the ANSI C header files. */
++/* Define to 1 if all of the C89 standard headers exist (not just the ones
++   required in a freestanding environment). This macro is provided for
++   backward compatibility; new code need not use it. */
+ #undef STDC_HEADERS
+ 
+ /* Define if stdlib.h declares unsetenv to return void. */
+ #undef UNSETENV_RETURNS_VOID
+ 
+-/* Enable extensions on AIX 3, Interix.  */
++/* Enable extensions on AIX, Interix, z/OS.  */
+ #ifndef _ALL_SOURCE
+ # undef _ALL_SOURCE
+ #endif
++/* Enable general extensions on macOS.  */
++#ifndef _DARWIN_C_SOURCE
++# undef _DARWIN_C_SOURCE
++#endif
++/* Enable general extensions on Solaris.  */
++#ifndef __EXTENSIONS__
++# undef __EXTENSIONS__
++#endif
+ /* Enable GNU extensions on systems that have them.  */
+ #ifndef _GNU_SOURCE
+ # undef _GNU_SOURCE
+ #endif
+-/* Enable threading extensions on Solaris.  */
++/* Enable X/Open compliant socket functions that do not require linking
++   with -lxnet on HP-UX 11.11.  */
++#ifndef _HPUX_ALT_XOPEN_SOCKET_API
++# undef _HPUX_ALT_XOPEN_SOCKET_API
++#endif
++/* Identify the host operating system as Minix.
++   This macro does not affect the system headers' behavior.
++   A future release of Autoconf may stop defining this macro.  */
++#ifndef _MINIX
++# undef _MINIX
++#endif
++/* Enable general extensions on NetBSD.
++   Enable NetBSD compatibility extensions on Minix.  */
++#ifndef _NETBSD_SOURCE
++# undef _NETBSD_SOURCE
++#endif
++/* Enable OpenBSD compatibility extensions on NetBSD.
++   Oddly enough, this does nothing on OpenBSD.  */
++#ifndef _OPENBSD_SOURCE
++# undef _OPENBSD_SOURCE
++#endif
++/* Define to 1 if needed for POSIX-compatible behavior.  */
++#ifndef _POSIX_SOURCE
++# undef _POSIX_SOURCE
++#endif
++/* Define to 2 if needed for POSIX-compatible behavior.  */
++#ifndef _POSIX_1_SOURCE
++# undef _POSIX_1_SOURCE
++#endif
++/* Enable POSIX-compatible threading on Solaris.  */
+ #ifndef _POSIX_PTHREAD_SEMANTICS
+ # undef _POSIX_PTHREAD_SEMANTICS
+ #endif
++/* Enable extensions specified by ISO/IEC TS 18661-5:2014.  */
++#ifndef __STDC_WANT_IEC_60559_ATTRIBS_EXT__
++# undef __STDC_WANT_IEC_60559_ATTRIBS_EXT__
++#endif
++/* Enable extensions specified by ISO/IEC TS 18661-1:2014.  */
++#ifndef __STDC_WANT_IEC_60559_BFP_EXT__
++# undef __STDC_WANT_IEC_60559_BFP_EXT__
++#endif
++/* Enable extensions specified by ISO/IEC TS 18661-2:2015.  */
++#ifndef __STDC_WANT_IEC_60559_DFP_EXT__
++# undef __STDC_WANT_IEC_60559_DFP_EXT__
++#endif
++/* Enable extensions specified by C23 Annex F.  */
++#ifndef __STDC_WANT_IEC_60559_EXT__
++# undef __STDC_WANT_IEC_60559_EXT__
++#endif
++/* Enable extensions specified by ISO/IEC TS 18661-4:2015.  */
++#ifndef __STDC_WANT_IEC_60559_FUNCS_EXT__
++# undef __STDC_WANT_IEC_60559_FUNCS_EXT__
++#endif
++/* Enable extensions specified by C23 Annex H and ISO/IEC TS 18661-3:2015.  */
++#ifndef __STDC_WANT_IEC_60559_TYPES_EXT__
++# undef __STDC_WANT_IEC_60559_TYPES_EXT__
++#endif
++/* Enable extensions specified by ISO/IEC TR 24731-2:2010.  */
++#ifndef __STDC_WANT_LIB_EXT2__
++# undef __STDC_WANT_LIB_EXT2__
++#endif
++/* Enable extensions specified by ISO/IEC 24747:2009.  */
++#ifndef __STDC_WANT_MATH_SPEC_FUNCS__
++# undef __STDC_WANT_MATH_SPEC_FUNCS__
++#endif
+ /* Enable extensions on HP NonStop.  */
+ #ifndef _TANDEM_SOURCE
+ # undef _TANDEM_SOURCE
+ #endif
+-/* Enable general extensions on Solaris.  */
+-#ifndef __EXTENSIONS__
+-# undef __EXTENSIONS__
++/* Enable X/Open extensions.  Define to 500 only if necessary
++   to make mbstate_t available.  */
++#ifndef _XOPEN_SOURCE
++# undef _XOPEN_SOURCE
+ #endif
+ 
+ 
+ /* Define if the system headers declare usleep to return void. */
+ #undef USLEEP_RETURNS_VOID
+ 
+-/* Enable large inode numbers on Mac OS X 10.5.  */
+-#ifndef _DARWIN_USE_64_BIT_INODE
+-# define _DARWIN_USE_64_BIT_INODE 1
+-#endif
+-
+ /* Number of bits in a file offset, on hosts where this is settable. */
+ #undef _FILE_OFFSET_BITS
+ 
+-/* Define for large files, on AIX-style hosts. */
++/* Define to 1 on platforms where this makes off_t a 64-bit type. */
+ #undef _LARGE_FILES
+ 
+-/* Define to 1 if on MINIX. */
+-#undef _MINIX
+-
+-/* Define to 2 if the system does not provide POSIX.1 features except with
+-   this defined. */
+-#undef _POSIX_1_SOURCE
++/* Number of bits in time_t, on hosts where this is settable. */
++#undef _TIME_BITS
+ 
+-/* Define to 1 if you need to in order for `stat' and other things to work. */
+-#undef _POSIX_SOURCE
++/* Define to 1 on platforms where this makes time_t a 64-bit type. */
++#undef __MINGW_USE_VC2005_COMPAT
+ 
+-/* Define to empty if `const' does not conform to ANSI C. */
++/* Define to empty if 'const' does not conform to ANSI C. */
+ #undef const
+diff --git a/../temp/ghc-8.6.5/mk/config.h.in b/./mk/config.h.in
+index 1014b7b..4d745a2 100644
+--- a/../temp/ghc-8.6.5/mk/config.h.in
++++ b/./mk/config.h.in
+@@ -69,12 +69,7 @@
+ /* Define to 1 if __thread is supported */
+ #undef CC_SUPPORTS_TLS
+ 
+-/* Define to one of `_getb67', `GETB67', `getb67' for Cray-2 and Cray-YMP
+-   systems. This function is required for `alloca.c' support on those systems.
+-   */
+-#undef CRAY_STACKSEG_END
+-
+-/* Define to 1 if using `alloca.c'. */
++/* Define to 1 if using 'alloca.c'. */
+ #undef C_ALLOCA
+ 
+ /* Define to 1 if your processor stores words of floats with the most
+@@ -84,38 +79,37 @@
+ /* Has visibility hidden */
+ #undef HAS_VISIBILITY_HIDDEN
+ 
+-/* Define to 1 if you have `alloca', as a function or macro. */
++/* Define to 1 if you have 'alloca', as a function or macro. */
+ #undef HAVE_ALLOCA
+ 
+-/* Define to 1 if you have <alloca.h> and it should be used (not on Ultrix).
+-   */
++/* Define to 1 if <alloca.h> works. */
+ #undef HAVE_ALLOCA_H
+ 
+ /* Define to 1 if you have the <bfd.h> header file. */
+ #undef HAVE_BFD_H
+ 
+-/* Define to 1 if you have the `clock_gettime' function. */
++/* Define to 1 if you have the 'clock_gettime' function. */
+ #undef HAVE_CLOCK_GETTIME
+ 
+-/* Define to 1 if you have the `ctime_r' function. */
++/* Define to 1 if you have the 'ctime_r' function. */
+ #undef HAVE_CTIME_R
+ 
+ /* Define to 1 if you have the <ctype.h> header file. */
+ #undef HAVE_CTYPE_H
+ 
+-/* Define to 1 if you have the declaration of `ctime_r', and to 0 if you
++/* Define to 1 if you have the declaration of 'ctime_r', and to 0 if you
+    don't. */
+ #undef HAVE_DECL_CTIME_R
+ 
+-/* Define to 1 if you have the declaration of `MADV_DONTNEED', and to 0 if you
++/* Define to 1 if you have the declaration of 'MADV_DONTNEED', and to 0 if you
+    don't. */
+ #undef HAVE_DECL_MADV_DONTNEED
+ 
+-/* Define to 1 if you have the declaration of `MADV_FREE', and to 0 if you
++/* Define to 1 if you have the declaration of 'MADV_FREE', and to 0 if you
+    don't. */
+ #undef HAVE_DECL_MADV_FREE
+ 
+-/* Define to 1 if you have the declaration of `MAP_NORESERVE', and to 0 if you
++/* Define to 1 if you have the declaration of 'MAP_NORESERVE', and to 0 if you
+    don't. */
+ #undef HAVE_DECL_MAP_NORESERVE
+ 
+@@ -128,7 +122,7 @@
+ /* Define to 1 if you have the <errno.h> header file. */
+ #undef HAVE_ERRNO_H
+ 
+-/* Define to 1 if you have the `eventfd' function. */
++/* Define to 1 if you have the 'eventfd' function. */
+ #undef HAVE_EVENTFD
+ 
+ /* Define to 1 if you have the <fcntl.h> header file. */
+@@ -137,19 +131,19 @@
+ /* Define to 1 if you have the <ffi.h> header file. */
+ #undef HAVE_FFI_H
+ 
+-/* Define to 1 if you have the `fork' function. */
++/* Define to 1 if you have the 'fork' function. */
+ #undef HAVE_FORK
+ 
+-/* Define to 1 if you have the `getclock' function. */
++/* Define to 1 if you have the 'getclock' function. */
+ #undef HAVE_GETCLOCK
+ 
+ /* Define to 1 if you have the `GetModuleFileName' function. */
+ #undef HAVE_GETMODULEFILENAME
+ 
+-/* Define to 1 if you have the `getrusage' function. */
++/* Define to 1 if you have the 'getrusage' function. */
+ #undef HAVE_GETRUSAGE
+ 
+-/* Define to 1 if you have the `gettimeofday' function. */
++/* Define to 1 if you have the 'gettimeofday' function. */
+ #undef HAVE_GETTIMEOFDAY
+ 
+ /* Define to 1 if you have the <grp.h> header file. */
+@@ -158,16 +152,16 @@
+ /* Define to 1 if you have the <inttypes.h> header file. */
+ #undef HAVE_INTTYPES_H
+ 
+-/* Define to 1 if you have the `bfd' library (-lbfd). */
++/* Define to 1 if you have the 'bfd' library (-lbfd). */
+ #undef HAVE_LIBBFD
+ 
+-/* Define to 1 if you have the `dl' library (-ldl). */
++/* Define to 1 if you have the 'dl' library (-ldl). */
+ #undef HAVE_LIBDL
+ 
+ /* Define to 1 if you have libffi. */
+ #undef HAVE_LIBFFI
+ 
+-/* Define to 1 if you have the `iberty' library (-liberty). */
++/* Define to 1 if you have the 'iberty' library (-liberty). */
+ #undef HAVE_LIBIBERTY
+ 
+ /* Define to 1 if you need to link with libm */
+@@ -176,10 +170,10 @@
+ /* Define to 1 if you have libnuma */
+ #undef HAVE_LIBNUMA
+ 
+-/* Define to 1 if you have the `pthread' library (-lpthread). */
++/* Define to 1 if you have the 'pthread' library (-lpthread). */
+ #undef HAVE_LIBPTHREAD
+ 
+-/* Define to 1 if you have the `rt' library (-lrt). */
++/* Define to 1 if you have the 'rt' library (-lrt). */
+ #undef HAVE_LIBRT
+ 
+ /* Define to 1 if you have the <limits.h> header file. */
+@@ -188,15 +182,15 @@
+ /* Define to 1 if you have the <locale.h> header file. */
+ #undef HAVE_LOCALE_H
+ 
+-/* Define to 1 if the system has the type `long long'. */
++/* Define to 1 if the system has the type 'long long'. */
+ #undef HAVE_LONG_LONG
+ 
+-/* Define to 1 if you have the <memory.h> header file. */
+-#undef HAVE_MEMORY_H
+-
+ /* Define to 1 if you have the mingwex library. */
+ #undef HAVE_MINGWEX
+ 
++/* Define to 1 if you have the <minix/config.h> header file. */
++#undef HAVE_MINIX_CONFIG_H
++
+ /* Define to 1 if you have the <nlist.h> header file. */
+ #undef HAVE_NLIST_H
+ 
+@@ -221,16 +215,16 @@
+ /* Define to 1 if you have the <sched.h> header file. */
+ #undef HAVE_SCHED_H
+ 
+-/* Define to 1 if you have the `sched_setaffinity' function. */
++/* Define to 1 if you have the 'sched_setaffinity' function. */
+ #undef HAVE_SCHED_SETAFFINITY
+ 
+-/* Define to 1 if you have the `setitimer' function. */
++/* Define to 1 if you have the 'setitimer' function. */
+ #undef HAVE_SETITIMER
+ 
+-/* Define to 1 if you have the `setlocale' function. */
++/* Define to 1 if you have the 'setlocale' function. */
+ #undef HAVE_SETLOCALE
+ 
+-/* Define to 1 if you have the `siginterrupt' function. */
++/* Define to 1 if you have the 'siginterrupt' function. */
+ #undef HAVE_SIGINTERRUPT
+ 
+ /* Define to 1 if you have the <signal.h> header file. */
+@@ -239,6 +233,9 @@
+ /* Define to 1 if you have the <stdint.h> header file. */
+ #undef HAVE_STDINT_H
+ 
++/* Define to 1 if you have the <stdio.h> header file. */
++#undef HAVE_STDIO_H
++
+ /* Define to 1 if you have the <stdlib.h> header file. */
+ #undef HAVE_STDLIB_H
+ 
+@@ -251,7 +248,7 @@
+ /* Define to 1 if Apple-style dead-stripping is supported. */
+ #undef HAVE_SUBSECTIONS_VIA_SYMBOLS
+ 
+-/* Define to 1 if you have the `sysconf' function. */
++/* Define to 1 if you have the 'sysconf' function. */
+ #undef HAVE_SYSCONF
+ 
+ /* Define to 1 if you have the <sys/cpuset.h> header file. */
+@@ -302,10 +299,10 @@
+ /* Define to 1 if you have the <termios.h> header file. */
+ #undef HAVE_TERMIOS_H
+ 
+-/* Define to 1 if you have the `timer_settime' function. */
++/* Define to 1 if you have the 'timer_settime' function. */
+ #undef HAVE_TIMER_SETTIME
+ 
+-/* Define to 1 if you have the `times' function. */
++/* Define to 1 if you have the 'times' function. */
+ #undef HAVE_TIMES
+ 
+ /* Define to 1 if you have the <time.h> header file. */
+@@ -317,12 +314,15 @@
+ /* Define to 1 if you have the <utime.h> header file. */
+ #undef HAVE_UTIME_H
+ 
+-/* Define to 1 if you have the `vfork' function. */
++/* Define to 1 if you have the 'vfork' function. */
+ #undef HAVE_VFORK
+ 
+ /* Define to 1 if you have the <vfork.h> header file. */
+ #undef HAVE_VFORK_H
+ 
++/* Define to 1 if you have the <wchar.h> header file. */
++#undef HAVE_WCHAR_H
++
+ /* Define to 1 if you have the <windows.h> header file. */
+ #undef HAVE_WINDOWS_H
+ 
+@@ -332,10 +332,10 @@
+ /* Define to 1 if you have the <winsock.h> header file. */
+ #undef HAVE_WINSOCK_H
+ 
+-/* Define to 1 if `fork' works. */
++/* Define to 1 if 'fork' works. */
+ #undef HAVE_WORKING_FORK
+ 
+-/* Define to 1 if `vfork' works. */
++/* Define to 1 if 'vfork' works. */
+ #undef HAVE_WORKING_VFORK
+ 
+ /* Define to 1 if C symbols have a leading underscore added by the compiler.
+@@ -366,67 +366,67 @@
+ /* Use mmap in the runtime linker */
+ #undef RTS_LINKER_USE_MMAP
+ 
+-/* The size of `char', as computed by sizeof. */
++/* The size of 'char', as computed by sizeof. */
+ #undef SIZEOF_CHAR
+ 
+-/* The size of `double', as computed by sizeof. */
++/* The size of 'double', as computed by sizeof. */
+ #undef SIZEOF_DOUBLE
+ 
+-/* The size of `float', as computed by sizeof. */
++/* The size of 'float', as computed by sizeof. */
+ #undef SIZEOF_FLOAT
+ 
+-/* The size of `int', as computed by sizeof. */
++/* The size of 'int', as computed by sizeof. */
+ #undef SIZEOF_INT
+ 
+-/* The size of `int16_t', as computed by sizeof. */
++/* The size of 'int16_t', as computed by sizeof. */
+ #undef SIZEOF_INT16_T
+ 
+-/* The size of `int32_t', as computed by sizeof. */
++/* The size of 'int32_t', as computed by sizeof. */
+ #undef SIZEOF_INT32_T
+ 
+-/* The size of `int64_t', as computed by sizeof. */
++/* The size of 'int64_t', as computed by sizeof. */
+ #undef SIZEOF_INT64_T
+ 
+-/* The size of `int8_t', as computed by sizeof. */
++/* The size of 'int8_t', as computed by sizeof. */
+ #undef SIZEOF_INT8_T
+ 
+-/* The size of `long', as computed by sizeof. */
++/* The size of 'long', as computed by sizeof. */
+ #undef SIZEOF_LONG
+ 
+-/* The size of `long long', as computed by sizeof. */
++/* The size of 'long long', as computed by sizeof. */
+ #undef SIZEOF_LONG_LONG
+ 
+-/* The size of `short', as computed by sizeof. */
++/* The size of 'short', as computed by sizeof. */
+ #undef SIZEOF_SHORT
+ 
+-/* The size of `uint16_t', as computed by sizeof. */
++/* The size of 'uint16_t', as computed by sizeof. */
+ #undef SIZEOF_UINT16_T
+ 
+-/* The size of `uint32_t', as computed by sizeof. */
++/* The size of 'uint32_t', as computed by sizeof. */
+ #undef SIZEOF_UINT32_T
+ 
+-/* The size of `uint64_t', as computed by sizeof. */
++/* The size of 'uint64_t', as computed by sizeof. */
+ #undef SIZEOF_UINT64_T
+ 
+-/* The size of `uint8_t', as computed by sizeof. */
++/* The size of 'uint8_t', as computed by sizeof. */
+ #undef SIZEOF_UINT8_T
+ 
+-/* The size of `unsigned char', as computed by sizeof. */
++/* The size of 'unsigned char', as computed by sizeof. */
+ #undef SIZEOF_UNSIGNED_CHAR
+ 
+-/* The size of `unsigned int', as computed by sizeof. */
++/* The size of 'unsigned int', as computed by sizeof. */
+ #undef SIZEOF_UNSIGNED_INT
+ 
+-/* The size of `unsigned long', as computed by sizeof. */
++/* The size of 'unsigned long', as computed by sizeof. */
+ #undef SIZEOF_UNSIGNED_LONG
+ 
+-/* The size of `unsigned long long', as computed by sizeof. */
++/* The size of 'unsigned long long', as computed by sizeof. */
+ #undef SIZEOF_UNSIGNED_LONG_LONG
+ 
+-/* The size of `unsigned short', as computed by sizeof. */
++/* The size of 'unsigned short', as computed by sizeof. */
+ #undef SIZEOF_UNSIGNED_SHORT
+ 
+-/* The size of `void *', as computed by sizeof. */
++/* The size of 'void *', as computed by sizeof. */
+ #undef SIZEOF_VOID_P
+ 
+ /* If using the C implementation of alloca, define if you know the
+@@ -437,10 +437,13 @@
+ 	STACK_DIRECTION = 0 => direction of growth unknown */
+ #undef STACK_DIRECTION
+ 
+-/* Define to 1 if you have the ANSI C header files. */
++/* Define to 1 if all of the C89 standard headers exist (not just the ones
++   required in a freestanding environment). This macro is provided for
++   backward compatibility; new code need not use it. */
+ #undef STDC_HEADERS
+ 
+-/* Define to 1 if you can safely include both <sys/time.h> and <time.h>. */
++/* Define to 1 if you can safely include both <sys/time.h> and <time.h>. This
++   macro is obsolete. */
+ #undef TIME_WITH_SYS_TIME
+ 
+ /* Enable single heap address space support */
+@@ -449,25 +452,95 @@
+ /* Set to 1 to use libdw */
+ #undef USE_LIBDW
+ 
+-/* Enable extensions on AIX 3, Interix.  */
++/* Enable extensions on AIX, Interix, z/OS.  */
+ #ifndef _ALL_SOURCE
+ # undef _ALL_SOURCE
+ #endif
++/* Enable general extensions on macOS.  */
++#ifndef _DARWIN_C_SOURCE
++# undef _DARWIN_C_SOURCE
++#endif
++/* Enable general extensions on Solaris.  */
++#ifndef __EXTENSIONS__
++# undef __EXTENSIONS__
++#endif
+ /* Enable GNU extensions on systems that have them.  */
+ #ifndef _GNU_SOURCE
+ # undef _GNU_SOURCE
+ #endif
+-/* Enable threading extensions on Solaris.  */
++/* Enable X/Open compliant socket functions that do not require linking
++   with -lxnet on HP-UX 11.11.  */
++#ifndef _HPUX_ALT_XOPEN_SOCKET_API
++# undef _HPUX_ALT_XOPEN_SOCKET_API
++#endif
++/* Identify the host operating system as Minix.
++   This macro does not affect the system headers' behavior.
++   A future release of Autoconf may stop defining this macro.  */
++#ifndef _MINIX
++# undef _MINIX
++#endif
++/* Enable general extensions on NetBSD.
++   Enable NetBSD compatibility extensions on Minix.  */
++#ifndef _NETBSD_SOURCE
++# undef _NETBSD_SOURCE
++#endif
++/* Enable OpenBSD compatibility extensions on NetBSD.
++   Oddly enough, this does nothing on OpenBSD.  */
++#ifndef _OPENBSD_SOURCE
++# undef _OPENBSD_SOURCE
++#endif
++/* Define to 1 if needed for POSIX-compatible behavior.  */
++#ifndef _POSIX_SOURCE
++# undef _POSIX_SOURCE
++#endif
++/* Define to 2 if needed for POSIX-compatible behavior.  */
++#ifndef _POSIX_1_SOURCE
++# undef _POSIX_1_SOURCE
++#endif
++/* Enable POSIX-compatible threading on Solaris.  */
+ #ifndef _POSIX_PTHREAD_SEMANTICS
+ # undef _POSIX_PTHREAD_SEMANTICS
+ #endif
++/* Enable extensions specified by ISO/IEC TS 18661-5:2014.  */
++#ifndef __STDC_WANT_IEC_60559_ATTRIBS_EXT__
++# undef __STDC_WANT_IEC_60559_ATTRIBS_EXT__
++#endif
++/* Enable extensions specified by ISO/IEC TS 18661-1:2014.  */
++#ifndef __STDC_WANT_IEC_60559_BFP_EXT__
++# undef __STDC_WANT_IEC_60559_BFP_EXT__
++#endif
++/* Enable extensions specified by ISO/IEC TS 18661-2:2015.  */
++#ifndef __STDC_WANT_IEC_60559_DFP_EXT__
++# undef __STDC_WANT_IEC_60559_DFP_EXT__
++#endif
++/* Enable extensions specified by C23 Annex F.  */
++#ifndef __STDC_WANT_IEC_60559_EXT__
++# undef __STDC_WANT_IEC_60559_EXT__
++#endif
++/* Enable extensions specified by ISO/IEC TS 18661-4:2015.  */
++#ifndef __STDC_WANT_IEC_60559_FUNCS_EXT__
++# undef __STDC_WANT_IEC_60559_FUNCS_EXT__
++#endif
++/* Enable extensions specified by C23 Annex H and ISO/IEC TS 18661-3:2015.  */
++#ifndef __STDC_WANT_IEC_60559_TYPES_EXT__
++# undef __STDC_WANT_IEC_60559_TYPES_EXT__
++#endif
++/* Enable extensions specified by ISO/IEC TR 24731-2:2010.  */
++#ifndef __STDC_WANT_LIB_EXT2__
++# undef __STDC_WANT_LIB_EXT2__
++#endif
++/* Enable extensions specified by ISO/IEC 24747:2009.  */
++#ifndef __STDC_WANT_MATH_SPEC_FUNCS__
++# undef __STDC_WANT_MATH_SPEC_FUNCS__
++#endif
+ /* Enable extensions on HP NonStop.  */
+ #ifndef _TANDEM_SOURCE
+ # undef _TANDEM_SOURCE
+ #endif
+-/* Enable general extensions on Solaris.  */
+-#ifndef __EXTENSIONS__
+-# undef __EXTENSIONS__
++/* Enable X/Open extensions.  Define to 500 only if necessary
++   to make mbstate_t available.  */
++#ifndef _XOPEN_SOURCE
++# undef _XOPEN_SOURCE
+ #endif
+ 
+ 
+@@ -486,26 +559,17 @@
+ # endif
+ #endif
+ 
+-/* Enable large inode numbers on Mac OS X 10.5.  */
+-#ifndef _DARWIN_USE_64_BIT_INODE
+-# define _DARWIN_USE_64_BIT_INODE 1
+-#endif
+-
+ /* Number of bits in a file offset, on hosts where this is settable. */
+ #undef _FILE_OFFSET_BITS
+ 
+-/* Define for large files, on AIX-style hosts. */
++/* Define to 1 on platforms where this makes off_t a 64-bit type. */
+ #undef _LARGE_FILES
+ 
+-/* Define to 1 if on MINIX. */
+-#undef _MINIX
+-
+-/* Define to 2 if the system does not provide POSIX.1 features except with
+-   this defined. */
+-#undef _POSIX_1_SOURCE
++/* Number of bits in time_t, on hosts where this is settable. */
++#undef _TIME_BITS
+ 
+-/* Define to 1 if you need to in order for `stat' and other things to work. */
+-#undef _POSIX_SOURCE
++/* Define to 1 on platforms where this makes time_t a 64-bit type. */
++#undef __MINGW_USE_VC2005_COMPAT
+ 
+ /* ARM pre v6 */
+ #undef arm_HOST_ARCH_PRE_ARMv6
+@@ -513,17 +577,17 @@
+ /* ARM pre v7 */
+ #undef arm_HOST_ARCH_PRE_ARMv7
+ 
+-/* Define to empty if `const' does not conform to ANSI C. */
++/* Define to empty if 'const' does not conform to ANSI C. */
+ #undef const
+ 
+-/* Define to `int' if <sys/types.h> does not define. */
++/* Define as a signed integer type capable of holding a process identifier. */
+ #undef pid_t
+ 
+ /* The supported LLVM version number */
+ #undef sUPPORTED_LLVM_VERSION
+ 
+-/* Define to `unsigned int' if <sys/types.h> does not define. */
++/* Define as 'unsigned int' if <stddef.h> doesn't define. */
+ #undef size_t
+ 
+-/* Define as `fork' if `vfork' does not work. */
++/* Define as 'fork' if 'vfork' does not work. */
+ #undef vfork
+diff --git a/../temp/ghc-8.6.5/mk/config.mk.in b/./mk/config.mk.in
+index c112a5f..76ae7f0 100644
+--- a/../temp/ghc-8.6.5/mk/config.mk.in
++++ b/./mk/config.mk.in
+@@ -199,7 +199,7 @@ GhcWithSMP := $(strip $(if $(filter YESNO, $(ArchSupportsSMP)$(GhcUnregisterised
+ # Whether to include GHCi in the compiler.  Depends on whether the RTS linker
+ # has support for this OS/ARCH combination.
+ 
+-OsSupportsGHCi=$(strip $(patsubst $(TargetOS_CPP), YES, $(findstring $(TargetOS_CPP), mingw32 linux solaris2 freebsd dragonfly netbsd openbsd darwin kfreebsdgnu)))
++OsSupportsGHCi=$(strip $(patsubst $(TargetOS_CPP), YES, $(findstring $(TargetOS_CPP), mingw32 linux solaris2 freebsd dragonfly netbsd openbsd darwin kfreebsdgnu haiku)))
+ ArchSupportsGHCi=$(strip $(patsubst $(TargetArch_CPP), YES, $(findstring $(TargetArch_CPP), i386 x86_64 powerpc powerpc64 powerpc64le sparc sparc64 arm aarch64)))
+ 
+ ifeq "$(OsSupportsGHCi)$(ArchSupportsGHCi)" "YESYES"
+diff --git a/../temp/ghc-8.6.5/rts/Linker.c b/./rts/Linker.c
+index b7e8385..6dfcd86 100644
+--- a/../temp/ghc-8.6.5/rts/Linker.c
++++ b/./rts/Linker.c
+@@ -72,7 +72,7 @@
+ #  include <mach-o/fat.h>
+ #endif
+ 
+-#if defined(x86_64_HOST_ARCH) && defined(darwin_HOST_OS)
++#if (defined(x86_64_HOST_ARCH) && defined(darwin_HOST_OS)) || defined(haiku_HOST_OS)
+ #define ALWAYS_PIC
+ #endif
+ 
+diff --git a/../temp/ghc-8.6.5/rts/LinkerInternals.h b/./rts/LinkerInternals.h
+index b48fc75..7c5c5b2 100644
+--- a/../temp/ghc-8.6.5/rts/LinkerInternals.h
++++ b/./rts/LinkerInternals.h
+@@ -337,7 +337,8 @@ char *cstring_from_section_name(
+ || defined(linux_android_HOST_OS) \
+ || defined(freebsd_HOST_OS) || defined(kfreebsdgnu_HOST_OS) \
+ || defined(dragonfly_HOST_OS) || defined(netbsd_HOST_OS) \
+-|| defined(openbsd_HOST_OS) || defined(gnu_HOST_OS)
++|| defined(openbsd_HOST_OS) || defined(gnu_HOST_OS) \
++|| defined(haiku_HOST_OS)
+ #  define OBJFORMAT_ELF
+ #  include "linker/ElfTypes.h"
+ #elif defined (mingw32_HOST_OS)
+diff --git a/../temp/ghc-8.6.5/rts/Task.h b/./rts/Task.h
+index 0410407..d9b61c8 100644
+--- a/../temp/ghc-8.6.5/rts/Task.h
++++ b/./rts/Task.h
+@@ -321,7 +321,7 @@ typedef StgWord64 TaskId;
+ //
+ #if defined(THREADED_RTS)
+ INLINE_HEADER TaskId serialiseTaskId (OSThreadId taskID) {
+-#if defined(freebsd_HOST_OS) || defined(darwin_HOST_OS)
++#if defined(freebsd_HOST_OS) || defined(darwin_HOST_OS) || defined(haiku_HOST_OS)
+     // Here OSThreadId is a pthread_t and pthread_t is a pointer, but within
+     // the process we can still use that pointer value as a unique id.
+     return (TaskId) (size_t) taskID;
+diff --git a/../temp/ghc-8.6.5/rts/linker/Elf.c b/./rts/linker/Elf.c
+index ede0482..cb33421 100644
+--- a/../temp/ghc-8.6.5/rts/linker/Elf.c
++++ b/./rts/linker/Elf.c
+@@ -4,7 +4,8 @@
+ || defined(linux_android_HOST_OS) \
+ || defined(freebsd_HOST_OS) || defined(kfreebsdgnu_HOST_OS) \
+ || defined(dragonfly_HOST_OS) || defined(netbsd_HOST_OS) \
+-|| defined(openbsd_HOST_OS) || defined(gnu_HOST_OS)
++|| defined(openbsd_HOST_OS) || defined(gnu_HOST_OS) \
++|| defined(haiku_HOST_OS)
+ 
+ // It is essential that this is included before any <elf.h> is included. <elf.h>
+ // defines R_XXX relocations, which would interfere with the COMPAT_R_XXX
+diff --git a/../temp/ghc-8.6.5/rts/posix/OSMem.c b/./rts/posix/OSMem.c
+index 5058f03..8be643a 100644
+--- a/../temp/ghc-8.6.5/rts/posix/OSMem.c
++++ b/./rts/posix/OSMem.c
+@@ -245,6 +245,9 @@ my_mmap (void *addr, W_ size, int operation)
+         // See Trac #7500.
+         ret = linux_retry_mmap(operation, size, ret, addr, prot, flags);
+     }
++# elif defined(haiku_HOST_OS)
++    if (ret == (void*)-1 && errno == EFAULT)
++    	ret = mmap(0, size, prot, MAP_ANON | MAP_PRIVATE, -1, 0);
+ # endif
+     if (ret == MAP_FAILED) {
+         return NULL;
+diff --git a/../temp/ghc-8.6.5/rts/rts.cabal b/./rts/rts.cabal
+index 701464e..676638b 100644
+--- a/../temp/ghc-8.6.5/rts/rts.cabal
++++ b/./rts/rts.cabal
+@@ -7,13 +7,13 @@ build-type: Simple
+ flag libm
+   default: True
+ flag librt
+-  default: True
++  default: False
+ flag libdl
+-  default: True
++  default: False
+ flag ffi
+   default: False
+ flag need-pthread
+-  default: True
++  default: False
+ flag libbfd
+   default: False
+ flag mingwex
+@@ -21,7 +21,7 @@ flag mingwex
+ flag libdw
+   default: False
+ flag libnuma
+-  default: True
++  default: False
+ flag 64bit
+   default: False
+ flag leading-underscore
+diff --git a/../temp/ghc-8.6.5/rules/library-path.mk b/./rules/library-path.mk
+index dbfd4be..45fbe72 100644
+--- a/../temp/ghc-8.6.5/rules/library-path.mk
++++ b/./rules/library-path.mk
+@@ -15,6 +15,8 @@ ifeq "$(TargetOS_CPP)" "mingw32"
+ prependLibraryPath = $(error Do not know how to prependLibraryPath on Windows)
+ else ifeq "$(TargetOS_CPP)" "darwin"
+ prependLibraryPath = export DYLD_LIBRARY_PATH="$1$${DYLD_LIBRARY_PATH:+:$$DYLD_LIBRARY_PATH}"
++else ifeq "$(TargetOS_CPP)" "haiku"
++prependLibraryPath = export LIBRARY_PATH="$1$${LIBRARY_PATH:+:$$LIBRARY_PATH}"
+ else
+ prependLibraryPath = export LD_LIBRARY_PATH="$1$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}"
+ endif
